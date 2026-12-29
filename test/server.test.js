@@ -119,6 +119,11 @@ test('B3: malformed URL GET /% returns 400 without crashing server, static sets 
 
   const traversal = await httpReq('GET', '/..%2Fpackage.json');
   assert.equal(traversal.status, 403);
+
+  const nullByte = await httpReq('GET', '/%00');
+  assert.equal(nullByte.status, 400);
+  const stillAlive = await httpReq('GET', '/health');
+  assert.equal(stillAlive.status, 200);
 });
 
 test('B1: double-roll during 700ms resolving window is rejected and turn advances once', async () => {

@@ -396,6 +396,10 @@ function serveStatic(req, res) {
     res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
     return res.end('Bad Request');
   }
+  if (urlPath.includes('\0')) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
+    return res.end('Bad Request');
+  }
   const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const target = path.resolve(PUBLIC_DIR, rel);
   // Reject anything that escapes public/ after resolution.
@@ -403,18 +407,23 @@ function serveStatic(req, res) {
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
     return res.end('Forbidden');
   }
-  fs.readFile(target, (error, data) => {
-    if (error) {
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
-      return res.end('Not found');
-    }
-    res.writeHead(200, {
-      'content-type': MIME[path.extname(target).toLowerCase()] || 'application/octet-stream',
-      'cache-control': 'no-cache',
-      ...SECURITY_HEADERS
+  try {
+    fs.readFile(target, (error, data) => {
+      if (error) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
+        return res.end('Not found');
+      }
+      res.writeHead(200, {
+        'content-type': MIME[path.extname(target).toLowerCase()] || 'application/octet-stream',
+        'cache-control': 'no-cache',
+        ...SECURITY_HEADERS
+      });
+      res.end(req.method === 'HEAD' ? undefined : data);
     });
-    res.end(req.method === 'HEAD' ? undefined : data);
-  });
+  } catch (e) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
+    res.end('Bad Request');
+  }
 }
 
 const server = http.createServer((req, res) => {

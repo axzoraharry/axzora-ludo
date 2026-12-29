@@ -513,11 +513,13 @@
 
                 $('lobby').classList.toggle('hidden', state.phase !== 'lobby');
                 ['boardWrap', 'seats', 'diceBar', 'log'].forEach((id) => $(id).classList.remove('hidden'));
-                $('leave').classList.toggle('hidden', state.phase !== 'over');
+                $('leave').textContent = state.phase === 'over' ? 'New Game' : 'Leave Room';
+                $('leave').classList.remove('hidden');
                 $('start').disabled = !(state.phase === 'lobby' && isHost);
             }
 
             // ---- networking ------------------------------------------------
+            let rejoining = false;
             function connect() {
                 const proto = location.protocol === 'https:' ? 'wss' : 'ws';
                 ws = new WebSocket(proto + '://' + location.host);
@@ -525,7 +527,10 @@
                 ws.onopen = () => {
                     reconnectDelay = 500;
                     setStatus(roomCode ? 'Reconnected — rejoin room ' + roomCode : 'Connected');
-                    if (roomCode) send({ t: 'join', code: roomCode, name: myName() });
+                    if (roomCode) {
+                        rejoining = true;
+                        send({ t: 'join', code: roomCode, name: myName() });
+                    }
                 };
 
                 ws.onmessage = (event) => {
@@ -536,6 +541,7 @@
                         window.__ludoState = msg;   // handy when debugging from the console
                         paint();
                     } else if (msg.t === 'joined') {
+                        rejoining = false;
                         const reSeated = roomCode === msg.code;
                         mySeat = msg.seat;
                         isHost = !!msg.host;
@@ -546,6 +552,7 @@
                         history.replaceState(null, '', '#' + msg.code);
                         if (state) paint();
                     } else if (msg.t === 'left') {
+                        rejoining = false;
                         resetToLobby();
                     } else if (msg.t === 'system') {
                         log('• ' + msg.text);
@@ -553,6 +560,10 @@
                         log(msg.from + ': ' + msg.text);
                     } else if (msg.t === 'error') {
                         log('! ' + msg.msg);
+                        if (rejoining && /already started|not found/i.test(msg.msg)) {
+                            rejoining = false;
+                            resetToLobby();
+                        }
                         setStatus(msg.msg, true);
                     }
                 };

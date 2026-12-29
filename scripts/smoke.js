@@ -35,7 +35,7 @@ function next(ws, match, timeout = 12000) {
     const deadline = Date.now() + timeout;
     const poll = () => {
       const i = ws._inbox.findIndex(match);
-      if (i >= 0) return resolve(ws._inbox.splice(i, 1)[0]);
+      if (i >= 0) return resolve(ws._inbox.splice(0, i + 1).pop());
       if (Date.now() > deadline) return reject(new Error('timed out waiting for a matching message'));
       setTimeout(poll, 25);
     };
