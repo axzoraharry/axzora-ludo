@@ -8,6 +8,7 @@
   "files": [
     "server.js",
     "game.js",
+    "public/",
     "README.md",
     "LICENSE"
   ],

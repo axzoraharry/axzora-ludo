@@ -8,5 +8,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
-      - run: npm test && npm run smoke
+      - run: npm ci
+      - run: npm test
+      - name: Smoke test against local server
+        run: |
+          PORT=18080 node server.js &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          npm run smoke -- http://127.0.0.1:18080

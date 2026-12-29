@@ -1,6 +1,7 @@
 /**
- * End-to-end protocol tests: a real HTTP + WebSocket server, real clients,
- * a full 4-player game played to a winner. Run with `npm test`.
+ * End-to-end protocol & regression tests: a real HTTP + WebSocket server,
+ * real clients, a full 4-player game, plus blocker/security regressions.
+ * Run with `npm test`.
  *
  * The server auto-listens on require, so PORT=0 (an ephemeral port) is set
  * before the module is loaded.
@@ -18,8 +19,20 @@ const app = require('../server');
 const baseUrl = () => 'http://127.0.0.1:' + app.server.address().port;
 const wsUrl = () => 'ws://127.0.0.1:' + app.server.address().port;
 
-async function connect() {
-  const ws = new WebSocket(wsUrl());
+function httpReq(method, reqPath) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(baseUrl() + reqPath, { method }, (res) => {
+      let data = '';
+      res.on('data', (c) => (data += c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function connect(options) {
+  const ws = new WebSocket(wsUrl(), options);
   await once(ws, 'open');
   const inbox = [];
   const waiters = [];
@@ -60,27 +73,298 @@ async function connect() {
 
 test.after(() => app.stop());
 
-/** Wait until the room state actually changes after an action. */
+/** Wait until the room state actually advances to an actionable phase (skipping resolving). */
 async function waitAdvance(client, prev) {
   for (let i = 0; i < 20; i++) {
     const m = await client.state(() => true, 5000);
-    if (m.phase !== 'lobby' && (m.phase !== prev.phase || m.turn !== prev.turn || m.dice !== prev.dice)) return m;
+    if (m.phase !== 'lobby' && m.phase !== 'resolving' && (m.phase !== prev.phase || m.turn !== prev.turn || m.dice !== prev.dice)) return m;
   }
   throw new Error('room state did not advance');
 }
 
-test('GET /health reports rooms and uptime', async () => {
-  const body = await new Promise((resolve, reject) => {
-    http.get(baseUrl() + '/health', (res) => {
-      let data = '';
-      res.on('data', (c) => (data += c));
-      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
-    }).on('error', reject);
-  });
-  assert.equal(body.status, 200);
-  assert.equal(body.json.ok, true);
-  assert.equal(typeof body.json.version, 'string');
-  assert.ok(body.json.uptime >= 0);
+test('GET/HEAD/OPTIONS /health supports CORS and query params; POST is 405', async () => {
+  const getRes = await httpReq('GET', '/health?check=1');
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers['access-control-allow-origin'], '*');
+  assert.match(getRes.headers['access-control-allow-methods'], /GET/);
+  assert.match(getRes.headers['access-control-allow-methods'], /OPTIONS/);
+  const json = JSON.parse(getRes.body);
+  assert.equal(json.ok, true);
+  assert.equal(typeof json.version, 'string');
+  assert.ok(json.uptime >= 0);
+
+  const headRes = await httpReq('HEAD', '/health');
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.body, '');
+  assert.equal(headRes.headers['access-control-allow-origin'], '*');
+
+  const optRes = await httpReq('OPTIONS', '/health');
+  assert.equal(optRes.status, 204);
+  assert.equal(optRes.headers['access-control-allow-origin'], '*');
+
+  const postRes = await httpReq('POST', '/health');
+  assert.equal(postRes.status, 405);
+});
+
+test('B3: malformed URL GET /% returns 400 without crashing server, static sets security headers', async () => {
+  const bad = await httpReq('GET', '/%');
+  assert.equal(bad.status, 400);
+  assert.equal(bad.headers['x-content-type-options'], 'nosniff');
+
+  // Server must still be alive and serving static HTML with security headers.
+  const idx = await httpReq('GET', '/');
+  assert.equal(idx.status, 200);
+  assert.equal(idx.headers['x-content-type-options'], 'nosniff');
+  assert.equal(idx.headers['x-frame-options'], 'SAMEORIGIN');
+
+  const traversal = await httpReq('GET', '/..%2Fpackage.json');
+  assert.equal(traversal.status, 403);
+});
+
+test('B1: double-roll during 700ms resolving window is rejected and turn advances once', async () => {
+  const origRoll = G.rollDice;
+  G.rollDice = () => 3; // deterministic no-move roll from yard
+  const a = await connect();
+  const b = await connect();
+  try {
+    a.send({ t: 'create', name: 'A' });
+    const { code } = await a.next((m) => m.t === 'joined');
+    b.send({ t: 'join', code, name: 'B' });
+    await b.next((m) => m.t === 'joined');
+
+    a.send({ t: 'start', fillAI: false });
+    await a.state((m) => m.phase === 'await_roll');
+    a.drain();
+
+    // First roll transitions immediately to resolving with dice=3.
+    a.send({ t: 'roll' });
+    const resolving = await a.state((m) => m.phase === 'resolving');
+    assert.equal(resolving.turn, 0);
+    assert.equal(resolving.dice, 3);
+
+    // Attempt double-roll cheat during the 700ms resolving window.
+    G.rollDice = () => 6;
+    a.send({ t: 'roll' });
+    const err = await a.next((m) => m.t === 'error');
+    assert.match(err.msg, /cannot roll/i);
+
+    // Turn must advance cleanly to seat 1 (not re-rolled to 6, not double-skipped).
+    const nextState = await a.state((m) => m.phase === 'await_roll', 2500);
+    assert.equal(nextState.turn, 1);
+    assert.equal(nextState.dice, 0);
+  } finally {
+    G.rollDice = origRoll;
+    a.close();
+    b.close();
+  }
+});
+
+test('B4: active player disconnecting during await_move hands turn to AI without deadlocking', async () => {
+  const origRoll = G.rollDice;
+  G.rollDice = () => 6; // force a 6 so active player enters await_move
+  const a = await connect();
+  const b = await connect();
+  try {
+    a.send({ t: 'create', name: 'A' });
+    const { code } = await a.next((m) => m.t === 'joined');
+    b.send({ t: 'join', code, name: 'B' });
+    await b.next((m) => m.t === 'joined');
+
+    a.send({ t: 'start', fillAI: false });
+    await b.state((m) => m.phase === 'await_roll');
+    b.drain();
+
+    a.send({ t: 'roll' });
+    const awaitMove = await b.state((m) => m.phase === 'await_move');
+    assert.equal(awaitMove.turn, 0);
+    assert.equal(awaitMove.dice, 6);
+
+    // Seat 0 disconnects mid-turn during await_move; next AI bonus roll will be 2 -> moves & passes turn.
+    G.rollDice = () => 2;
+    a.close();
+
+    // AI must execute the pending move (moving a token out of yard to prog 0) and continue play.
+    const moved = await b.state((m) => m.players[0].ai === true && m.players[0].toks.some((t) => t >= 0), 3000);
+    assert.equal(moved.players[0].ai, true);
+    assert.ok(moved.players[0].toks.some((t) => t >= 0), 'AI moved a token out of the yard');
+  } finally {
+    G.rollDice = origRoll;
+    a.close();
+    b.close();
+  }
+});
+
+test('B5: lobby disconnect re-seats surviving players and notifies new host', async () => {
+  const a = await connect();
+  const b = await connect();
+  const c = await connect();
+  try {
+    a.send({ t: 'create', name: 'HostA' });
+    const { code } = await a.next((m) => m.t === 'joined');
+    b.send({ t: 'join', code, name: 'GuestB' });
+    const bJoin1 = await b.next((m) => m.t === 'joined');
+    assert.equal(bJoin1.seat, 1);
+    assert.equal(bJoin1.host, false);
+
+    c.send({ t: 'join', code, name: 'GuestC' });
+    const cJoin1 = await c.next((m) => m.t === 'joined');
+    assert.equal(cJoin1.seat, 2);
+    assert.equal(cJoin1.host, false);
+
+    b.drain();
+    c.drain();
+    // Host leaves the lobby.
+    a.close();
+
+    const bJoin2 = await b.next((m) => m.t === 'joined');
+    assert.equal(bJoin2.seat, 0);
+    assert.equal(bJoin2.host, true);
+
+    const cJoin2 = await c.next((m) => m.t === 'joined');
+    assert.equal(cJoin2.seat, 1);
+    assert.equal(cJoin2.host, false);
+
+    // New host B can start the game without error.
+    b.send({ t: 'start', fillAI: false });
+    const started = await b.state((m) => m.phase === 'await_roll');
+    assert.equal(started.players.length, 2);
+    assert.equal(started.players[0].name, 'GuestB');
+    assert.equal(started.players[1].name, 'GuestC');
+  } finally {
+    a.close();
+    b.close();
+    c.close();
+  }
+});
+
+test('stake cap, 1-player fillAI=false rejection, and leave message', async () => {
+  const a = await connect();
+  try {
+    a.send({ t: 'create', name: 'Whale', stake: 1e308 });
+    const joined = await a.next((m) => m.t === 'joined');
+    const st = await a.state();
+    assert.equal(st.stake, G.MAX_STAKE);
+
+    // Reject 1-player match when fillAI: false.
+    a.send({ t: 'start', fillAI: false });
+    const err = await a.next((m) => m.t === 'error');
+    assert.match(err.msg, /at least 2 players/i);
+
+    // Leave cleans up the empty room.
+    a.send({ t: 'leave' });
+    const left = await a.next((m) => m.t === 'left');
+    assert.equal(left.t, 'left');
+    assert.equal(app.rooms.has(joined.code), false);
+  } finally {
+    a.close();
+  }
+});
+
+test('chat sanitization, rate limit, and system message separation', async () => {
+  const a = await connect();
+  const b = await connect();
+  try {
+    a.send({ t: 'create', name: 'table' }); // attempt spoofing old system sender name
+    const { code } = await a.next((m) => m.t === 'joined');
+    b.send({ t: 'join', code, name: 'Bob' });
+    await b.next((m) => m.t === 'joined');
+
+    // Empty / control-only chat is rejected.
+    a.send({ t: 'chat', text: '   \n\r\t\x00   ' });
+    const emptyErr = await a.next((m) => m.t === 'error');
+    assert.match(emptyErr.msg, /empty/i);
+
+    // Newlines and angle brackets are stripped from chat.
+    a.send({ t: 'chat', text: 'hello\n\n<script>alert(1)</script>\tworld' });
+    const chat = await b.next((m) => m.t === 'chat');
+    assert.equal(chat.from, 'table');
+    assert.equal(chat.text, 'hello scriptalert(1)/script world');
+    assert.ok(!chat.text.includes('\n') && !chat.text.includes('<'));
+
+    // Chat rate limit triggers after exceeding 5 chats in window.
+    for (let i = 0; i < 4; i++) a.send({ t: 'chat', text: 'msg ' + i });
+    a.send({ t: 'chat', text: 'too fast' });
+    const rateErr = await a.next((m) => m.t === 'error');
+    assert.match(rateErr.msg, /rate limit/i);
+
+    // Capture emits a distinct { t: 'system' } event rather than { t: 'chat', from: 'table' }.
+    a.send({ t: 'start', fillAI: false });
+    await b.state((m) => m.phase === 'await_roll');
+    const room = app.rooms.get(code);
+    room.players[0].toks = [1, -1, -1, -1];
+    room.players[1].toks = [37, -1, -1, -1];
+    room.turn = 1;
+    room.dice = 3;
+    room.phase = 'await_move';
+    b.send({ t: 'move', ti: 0 });
+    const sys = await a.next((m) => m.t === 'system');
+    assert.match(sys.text, /sent 1 token/i);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test('non-active human disconnect during AI turn preserves single AI timer without overlap', async () => {
+  const a = await connect();
+  const b = await connect();
+  try {
+    a.send({ t: 'create', name: 'A' });
+    const { code } = await a.next((m) => m.t === 'joined');
+    b.send({ t: 'join', code, name: 'B' });
+    await b.next((m) => m.t === 'joined');
+
+    a.send({ t: 'start', fillAI: true });
+    await a.state((m) => m.phase === 'await_roll');
+    a.drain();
+
+    const room = app.rooms.get(code);
+    const origRoll = G.rollDice;
+    G.rollDice = () => 3;
+    try {
+      a.send({ t: 'roll' });
+      await a.state((m) => m.phase === 'resolving');
+      const timerBefore = room._timer;
+      assert.ok(timerBefore, 'resolving timer is active');
+
+      // Non-active human B disconnects during resolving timer.
+      b.close();
+      await a.state((m) => m.players[1] && m.players[1].ai === true);
+      assert.equal(room._timer, timerBefore, 'non-active disconnect must not overwrite or duplicate active timer');
+    } finally {
+      G.rollDice = origRoll;
+    }
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test('per-IP room cap rejects creating rooms past MAX_ROOMS_PER_IP', async () => {
+  const sockets = [];
+  try {
+    for (let i = 0; i < 10; i++) {
+      const s = await connect();
+      sockets.push(s);
+      s.send({ t: 'create', name: 'R' + i });
+      await s.next((m) => m.t === 'joined');
+    }
+    const extra = await connect();
+    sockets.push(extra);
+    extra.send({ t: 'create', name: 'TooMany' });
+    const err = await extra.next((m) => m.t === 'error');
+    assert.match(err.msg, /too many active rooms/i);
+  } finally {
+    sockets.forEach((s) => s.close());
+    // Wait briefly so close handlers clean up the 10 rooms before subsequent tests.
+    await new Promise((r) => setTimeout(r, 150));
+  }
+});
+
+test('WebSocket rejects foreign Origin headers by default', async () => {
+  const ws = new WebSocket(wsUrl(), { headers: { origin: 'https://evil.example' } });
+  const [err] = await once(ws, 'error');
+  assert.match(String(err.message), /403/);
 });
 
 test('create -> join -> start -> a full game reaches a winner', async () => {

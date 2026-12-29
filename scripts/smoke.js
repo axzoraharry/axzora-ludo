@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Post-deploy smoke test: create a room, join it, start a game and play six
- * turns against a *running* server (local or Render).
+ * Post-deploy smoke test: create a room, join it, start a game and play turns
+ * against a *running* server (local or Render).
  *
  *   npm run smoke                          # http://127.0.0.1:8080
  *   npm run smoke -- https://host.onrender.com
@@ -30,7 +30,7 @@ function open() {
 }
 
 /** Resolve with the first queued message matching `match`, waiting if needed. */
-function next(ws, match, timeout = 8000) {
+function next(ws, match, timeout = 12000) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeout;
     const poll = () => {
@@ -53,7 +53,9 @@ const legalTokens = (state, seat) => state.players[seat].toks
 (async () => {
   console.log('Axzora Ludo smoke test → ' + httpUrl);
 
-  const health = await fetch(httpUrl + '/health').then((r) => r.json());
+  const healthRes = await fetch(httpUrl + '/health');
+  if (!healthRes.ok) throw new Error('/health returned HTTP ' + healthRes.status);
+  const health = await healthRes.json();
   step('health ok=' + health.ok + ' version=' + health.version + ' rooms=' + health.rooms);
   if (!health.ok) throw new Error('/health did not report ok');
 
@@ -79,18 +81,27 @@ const legalTokens = (state, seat) => state.players[seat].toks
     const seat = state.turn;
     const client = clients[seat];
     if (!client) {
-      // AI seat: wait for it to play itself.
-      state = await next(host, (m) => m.t === 'state' && (m.turn !== seat || m.phase === 'over'));
+      // AI seat: wait until the turn passes to another seat or the game ends.
+      state = await next(host, (m) => m.t === 'state' && m.phase !== 'resolving' && (m.turn !== seat || m.phase === 'over'));
       continue;
     }
     if (state.phase === 'await_roll') {
       send(client, { t: 'roll' });
+      // Rolling a 6 transitions to await_move for the same seat; a no-move roll
+      // transitions through resolving -> await_roll on the next seat.
+      state = await next(host, (m) => m.t === 'state' && (
+        m.phase === 'await_move' || m.phase === 'over' || (m.phase === 'await_roll' && m.turn !== seat)
+      ));
     } else if (state.phase === 'await_move') {
-      send(client, { t: 'move', ti: legalTokens(state, seat)[0] });
+      const legal = legalTokens(state, seat);
+      if (!legal.length) throw new Error('await_move received with no legal tokens');
+      send(client, { t: 'move', ti: legal[0] });
+      state = await next(host, (m) => m.t === 'state' && (m.phase === 'await_roll' || m.phase === 'over'));
+    } else if (state.phase === 'resolving') {
+      state = await next(host, (m) => m.t === 'state' && m.phase !== 'resolving');
     } else {
       break;
     }
-    state = await next(host, (m) => m.t === 'state' && (m.turn !== seat || m.phase === 'over'));
   }
   step('played turns until phase=' + state.phase + ', dice=' + state.dice);
   if (state.phase === 'lobby') throw new Error('game never left the lobby');

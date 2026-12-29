@@ -127,6 +127,12 @@
             width: min(92vw, 460px);
         }
 
+        @media (max-width: 440px) {
+            #seats {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
         .seat {
             background: var(--panel);
             border: 1px solid var(--line);
@@ -164,9 +170,11 @@
         #die {
             width: 58px;
             height: 58px;
+            padding: 0;
             border-radius: 14px;
             border: 1px solid var(--line);
             background: #0e131b;
+            color: var(--ink);
             display: grid;
             place-items: center;
             font-size: 26px;
@@ -175,10 +183,27 @@
             flex: 0 0 auto;
         }
 
+        #die:disabled {
+            opacity: .75;
+            cursor: default;
+        }
+
         #die.hot {
             border-color: var(--accent);
             background: #241d00;
             animation: pulse 1.2s ease-in-out infinite;
+        }
+
+        #hint {
+            flex: 1 1 auto;
+            min-width: 0;
+            font-size: 13px;
+            color: var(--dim);
+        }
+
+        #leave {
+            flex: 0 0 auto;
+            white-space: nowrap;
         }
 
         @keyframes pulse {
@@ -201,6 +226,7 @@
 
         #log div {
             white-space: pre-wrap;
+            word-break: break-word;
         }
 
         .hidden {
@@ -223,17 +249,18 @@
             <button id="join" style="flex:0 0 84px">Join</button>
         </div>
         <div class="row">
-            <label style="font-size:13px;color:var(--dim)">Happy Paisa stake</label>
-            <input id="stake" type="number" min="0" step="1" value="0" style="flex:0 0 90px">
-            <button id="start" class="primary" style="flex:1">Start with AI</button>
+            <label for="stake" style="font-size:13px;color:var(--dim)">Happy Paisa stake</label>
+            <input id="stake" type="number" min="0" max="1000000" step="1" value="0" style="flex:0 0 96px">
+            <button id="start" class="primary" style="flex:1" disabled>Start with AI</button>
         </div>
     </section>
 
     <div id="boardWrap" class="hidden"><canvas id="board" width="900" height="900"></canvas></div>
     <div id="seats" class="hidden"></div>
     <div id="diceBar" class="hidden">
-        <div id="die">–</div>
-        <div style="font-size:13px;color:var(--dim)" id="hint">Waiting…</div>
+        <button id="die" type="button" aria-label="Roll dice" disabled>–</button>
+        <div id="hint">Waiting…</div>
+        <button id="leave" type="button" class="primary hidden">New Game</button>
     </div>
     <div id="log" class="hidden"></div>
 
@@ -255,9 +282,13 @@
                 [[7, 13], [7, 12], [7, 11], [7, 10], [7, 9]],
                 [[13, 7], [12, 7], [11, 7], [10, 7], [9, 7]]
             ];
-            const YARD = [[0.7, 9.7], [0.7, 0.7], [9.7, 0.7], [9.7, 9.7]];
+            // Center-box resting positions for finished tokens (prog === 56), one side per seat.
+            const HOME_CENTER = [[6.55, 7.5], [7.5, 6.55], [8.45, 7.5], [7.5, 8.45]];
+            // Quadrants aligned with each seat's spawn arm: r=top-left, g=top-right, y=bottom-right, b=bottom-left.
+            const YARD = [[0.7, 0.7], [9.7, 0.7], [9.7, 9.7], [0.7, 9.7]];
             const SLOTS = [[0, 0], [2.1, 0], [0, 2.1], [2.1, 2.1]];
             const HOME_PROG = 56;
+            const MAX_STAKE = 1000000;
 
             const $ = (id) => document.getElementById(id);
             const canvas = $('board');
@@ -267,6 +298,7 @@
             let ws = null;
             let state = null;
             let mySeat = -1;
+            let isHost = false;
             let roomCode = '';
             let reconnectDelay = 500;
 
@@ -283,9 +315,6 @@
             };
 
             // ---- rendering -------------------------------------------------
-            const cellColor = (r, c) =>
-                (r < 6 && c < 6) ? 'g' : (r < 6 && c > 8) ? 'y' : (r > 8 && c < 6) ? 'r' : (r > 8 && c > 8) ? 'b' : null;
-
             function drawBoard() {
                 ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -349,15 +378,13 @@
 
             function tokenPos(seat, prog) {
                 if (prog < 0) {
-                    const [ox, oy] = YARD[seat];
                     return null;
                 }
                 if (prog >= HOME_PROG) {
-                    const col = HOME_COL[seat][4];
-                    return [col[1] + 0.5, col[0] + 0.5];
+                    return HOME_CENTER[seat];
                 }
                 if (prog > 50) {
-                    const col = HOME_COL[seat][Math.min(4, prog - 52)];
+                    const col = HOME_COL[seat][prog - 51];
                     return [col[1] + 0.5, col[0] + 0.5];
                 }
                 const [r, c] = PATH[(ENTRY[seat] + prog) % 52];
@@ -376,9 +403,10 @@
 
             function movableTokens() {
                 if (!state || state.phase !== 'await_move' || state.turn !== mySeat) return [];
-                const toks = state.players[mySeat].toks;
+                const player = state.players[mySeat];
+                if (!player) return [];
                 const out = [];
-                toks.forEach((prog, i) => {
+                player.toks.forEach((prog, i) => {
                     if (prog >= HOME_PROG) return;
                     if (prog < 0 ? state.dice === 6 : prog + state.dice <= HOME_PROG) out.push(i);
                 });
@@ -429,6 +457,22 @@
                 });
             }
 
+            function resetToLobby() {
+                state = null;
+                mySeat = -1;
+                isHost = false;
+                roomCode = '';
+                $('lobby').classList.remove('hidden');
+                ['boardWrap', 'seats', 'diceBar', 'log', 'leave'].forEach((id) => $(id).classList.add('hidden'));
+                $('start').disabled = true;
+                $('die').disabled = true;
+                $('die').textContent = '–';
+                $('die').classList.remove('hot');
+                history.replaceState(null, '', location.pathname);
+                setStatus(ws && ws.readyState === 1 ? 'Connected' : 'Disconnected — retrying…', !(ws && ws.readyState === 1));
+                drawBoard();
+            }
+
             function paint() {
                 drawBoard();
                 drawTokens();
@@ -448,20 +492,29 @@
                 });
 
                 const die = $('die');
-                die.textContent = state.phase === 'await_roll' ? '?' : (state.dice || '–');
+                if (state.phase === 'await_roll') {
+                    die.textContent = state.dice ? String(state.dice) : '?';
+                } else {
+                    die.textContent = state.dice ? String(state.dice) : '–';
+                }
                 const hot = state.phase === 'await_roll' && state.turn === mySeat;
                 die.classList.toggle('hot', hot);
+                die.disabled = !hot;
 
+                const activePlayer = state.players[state.turn];
+                const activeName = activePlayer ? activePlayer.name : 'player';
                 let hint = 'Waiting…';
-                if (state.phase === 'lobby') hint = mySeat === 0 ? 'Share code ' + state.code + ', then press Start with AI' : 'Waiting for the host to start';
-                else if (state.phase === 'await_roll') hint = state.turn === mySeat ? 'Tap the die to roll' : 'Waiting for ' + state.players[state.turn].name;
-                else if (state.phase === 'await_move') hint = state.turn === mySeat ? 'Tap a highlighted token' : 'Waiting for ' + state.players[state.turn].name;
+                if (state.phase === 'lobby') hint = isHost ? 'Share code ' + state.code + ', then press Start with AI' : 'Waiting for the host to start';
+                else if (state.phase === 'await_roll') hint = state.turn === mySeat ? 'Tap the die to roll' : 'Waiting for ' + activeName;
+                else if (state.phase === 'resolving') hint = activeName + ' rolled ' + state.dice + ' — no legal move';
+                else if (state.phase === 'await_move') hint = state.turn === mySeat ? 'Tap a highlighted token' : 'Waiting for ' + activeName;
                 else if (state.phase === 'over') hint = 'Winner: ' + (state.players[state.winner] ? state.players[state.winner].name : '—');
                 $('hint').textContent = hint;
 
                 $('lobby').classList.toggle('hidden', state.phase !== 'lobby');
                 ['boardWrap', 'seats', 'diceBar', 'log'].forEach((id) => $(id).classList.remove('hidden'));
-                $('start').disabled = !(state.phase === 'lobby' && mySeat === 0);
+                $('leave').classList.toggle('hidden', state.phase !== 'over');
+                $('start').disabled = !(state.phase === 'lobby' && isHost);
             }
 
             // ---- networking ------------------------------------------------
@@ -483,11 +536,19 @@
                         window.__ludoState = msg;   // handy when debugging from the console
                         paint();
                     } else if (msg.t === 'joined') {
+                        const reSeated = roomCode === msg.code;
                         mySeat = msg.seat;
+                        isHost = !!msg.host;
                         roomCode = msg.code;
-                        setStatus('Room ' + msg.code + ' — seat ' + (msg.seat + 1));
-                        log('Joined room ' + msg.code);
+                        setStatus('Room ' + msg.code + ' — seat ' + (msg.seat + 1) + (isHost ? ' (host)' : ''));
+                        if (!reSeated) log('Joined room ' + msg.code);
+                        else log('Seat updated: seat ' + (msg.seat + 1) + (isHost ? ' (host)' : ''));
                         history.replaceState(null, '', '#' + msg.code);
+                        if (state) paint();
+                    } else if (msg.t === 'left') {
+                        resetToLobby();
+                    } else if (msg.t === 'system') {
+                        log('• ' + msg.text);
                     } else if (msg.t === 'chat') {
                         log(msg.from + ': ' + msg.text);
                     } else if (msg.t === 'error') {
@@ -513,7 +574,8 @@
 
             // ---- interaction -----------------------------------------------
             $('create').onclick = () => {
-                const stake = Math.max(0, Math.floor(Number($('stake').value) || 0));
+                const raw = Number($('stake').value) || 0;
+                const stake = Math.min(MAX_STAKE, Math.max(0, Math.floor(Number.isFinite(raw) ? raw : 0)));
                 send({ t: 'create', name: myName(), stake });
             };
 
@@ -526,7 +588,15 @@
             $('start').onclick = () => send({ t: 'start', fillAI: true });
 
             $('die').onclick = () => {
-                if (state && state.phase === 'await_roll' && state.turn === mySeat) send({ t: 'roll' });
+                if (state && state.phase === 'await_roll' && state.turn === mySeat) {
+                    $('die').disabled = true;
+                    send({ t: 'roll' });
+                }
+            };
+
+            $('leave').onclick = () => {
+                send({ t: 'leave' });
+                resetToLobby();
             };
 
             canvas.addEventListener('click', (event) => {
@@ -551,7 +621,7 @@
             if (hash.length === 4) $('code').value = hash;
 
             // roundRect is missing on older WebViews.
-            if (!CanvasRenderingContext2D.prototype.roundRect) {
+            if (typeof CanvasRenderingContext2D !== 'undefined' && !CanvasRenderingContext2D.prototype.roundRect) {
                 CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
                     const radius = Math.min(r, w / 2, h / 2);
                     this.moveTo(x + radius, y);
@@ -564,6 +634,7 @@
                 };
             }
 
+            window.__ludo = { tokenPos, tokenCell, YARD, HOME_COL, HOME_CENTER, PATH };
             drawBoard();
             connect();
         })();

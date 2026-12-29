@@ -8,9 +8,10 @@
  *
  * The board is the standard 15x15 Ludo cross flattened to 52 main-loop cells.
  * Progress per token is -1 (still in the yard) .. 56 (home). 0 is the start
- * cell of the player's own arm; 51 is the last main-loop cell before the home
- * column, 52..56 are the five home-column cells.
+ * cell of the player's own arm; 50 (LAST_LOOP_PROG) is the last main-loop cell
+ * before the home column, 51..55 are the five home-column cells, and 56 is home.
  */
+const crypto = require('crypto');
 
 // ---- board geometry -------------------------------------------------------
 const PATH = [
@@ -28,6 +29,7 @@ const ENTRY = [0, 13, 26, 39];
 const LOOP = PATH.length;      // 52
 const HOME = 56;               // progress value of a token that has finished
 const LAST_LOOP_PROG = 50;     // last progress that still sits on the main loop
+const MAX_STAKE = 1_000_000;   // cap stake so pot always stays a safe integer
 
 // ---- room -----------------------------------------------------------------
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no I, O, 0, 1
@@ -35,9 +37,13 @@ const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no I, O, 0, 1
 function makeCode(exists) {
   for (;;) {
     let code = '';
-    for (let i = 0; i < 4; i++) code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+    for (let i = 0; i < 4; i++) code += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
     if (!exists || !exists(code)) return code;
   }
+}
+
+function rollDice() {
+  return crypto.randomInt(1, 7);
 }
 
 function newRoom(stake) {
@@ -47,11 +53,11 @@ function newRoom(stake) {
     players: [],
     turn: 0,
     dice: 0,
-    phase: 'lobby',      // lobby | await_roll | await_move | over
+    phase: 'lobby',      // lobby | await_roll | resolving | await_move | over
     rolledSix: false,
     winner: -1,
     host: 0,
-    stake: Number.isFinite(s) && s > 0 ? Math.floor(s) : 0,
+    stake: Number.isFinite(s) && s > 0 ? Math.min(Math.floor(s), MAX_STAKE) : 0,
     pot: 0,
     createdAt: Date.now(),
     lastActivity: Date.now()
@@ -75,7 +81,7 @@ function movable(room, seat) {
   return p.toks.map((_, i) => i).filter(i => canMove(p, p.toks[i], room.dice));
 }
 
-/** Main-loop cell of a seat's token, for progress 0..51. */
+/** Main-loop cell of a seat's token, for progress 0..50 (LAST_LOOP_PROG). */
 function loopCellIndex(seat, prog) {
   return (ENTRY[seat] + prog) % LOOP;
 }
@@ -184,6 +190,9 @@ function aiPick(room, seat, moves) {
 
 /** Seat a fresh game. `fillAI` pads the room with CPU opponents. */
 function startGame(room, fillAI) {
+  if (fillAI === false && room.players.length < 2) {
+    throw new Error('Need at least 2 players to start without AI');
+  }
   if (fillAI !== false) {
     while (room.players.length < 4) {
       room.players.push({
@@ -235,8 +244,8 @@ function view(room) {
 }
 
 module.exports = {
-  PATH, SAFE, COLORS, ENTRY, LOOP, HOME, LAST_LOOP_PROG,
-  makeCode, newRoom, seatOf,
+  PATH, SAFE, COLORS, ENTRY, LOOP, HOME, LAST_LOOP_PROG, MAX_STAKE,
+  makeCode, rollDice, newRoom, seatOf,
   canMove, movable, loopCellIndex, applyMove, hasWon, checkWin,
   nextTurn, activeSeat, aiPick, startGame, view
 };
