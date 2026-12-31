@@ -1,8 +1,11 @@
 /**
- * Rules tests — no sockets, no timing. Run with `npm test`.
+ * Rules & client geometry tests — no sockets, no timing. Run with `npm test`.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const G = require('../game');
 
 function room4() {
@@ -48,7 +51,7 @@ test('movable lists only legal tokens', () => {
 test('loopCellIndex wraps around the 52-cell loop from each seat entry', () => {
   assert.equal(G.loopCellIndex(0, 0), 0);
   assert.equal(G.loopCellIndex(1, 0), 13);
-  assert.equal(G.loopCellIndex(3, 51), (39 + 51) % 52);
+  assert.equal(G.loopCellIndex(3, 50), (39 + 50) % 52);
 });
 
 test('applyMove captures an enemy on an unsafe cell and sends it home', () => {
@@ -125,20 +128,107 @@ test('view() exposes state but never sockets', () => {
   assert.ok(!JSON.stringify(snapshot).includes('secret'));
 });
 
-test('makeCode uses an unambiguous 4-character alphabet', () => {
+test('makeCode uses an unambiguous 4-character alphabet and rollDice stays in 1..6', () => {
   for (let i = 0; i < 200; i++) {
     const code = G.makeCode();
     assert.equal(code.length, 4);
     assert.match(code, /^[A-HJ-NP-Z2-9]{4}$/);
+    const d = G.rollDice();
+    assert.ok(Number.isInteger(d) && d >= 1 && d <= 6);
   }
   const taken = new Set(['AAAA']);
   assert.notEqual(G.makeCode((c) => taken.has(c)), 'AAAA');
 });
 
-test('newRoom sanitises the stake', () => {
+test('newRoom sanitises and caps stake to MAX_STAKE', () => {
   assert.equal(G.newRoom(100).stake, 100);
   assert.equal(G.newRoom(-5).stake, 0);
   assert.equal(G.newRoom('abc').stake, 0);
-  assert.equal(G.newRoom(1e12).stake, 1e12);
+  assert.equal(G.newRoom(Infinity).stake, 0);
+  assert.equal(G.newRoom(1e12).stake, G.MAX_STAKE);
+  assert.equal(G.newRoom(1e308).stake, G.MAX_STAKE);
   assert.equal(G.newRoom(undefined).stake, 0);
+});
+
+test('startGame rejects 1-player match when fillAI is false', () => {
+  const room = G.newRoom(10);
+  room.players.push({ ws: null, seat: 0, color: 'r', name: 'Solo', ai: false, toks: [-1, -1, -1, -1], done: false });
+  assert.throws(() => G.startGame(room, false), /at least 2 players/i);
+});
+
+test('client public/index.html: tokenPos/tokenCell handle prog=51..56 without crashing and yards align', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  assert.match(html, /<button[^>]*id="start"[^>]*disabled/, '#start must be disabled initially');
+  assert.match(html, /<button[^>]*id="die"/, '#die must be a keyboard-accessible button');
+
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'inline script found');
+
+  const noop = () => {};
+  const ctxStub = {
+    clearRect: noop, beginPath: noop, moveTo: noop, lineTo: noop, stroke: noop,
+    fill: noop, roundRect: noop, fillText: noop, arc: noop
+  };
+  const makeEl = (id) => ({
+    id,
+    width: 900,
+    height: 900,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    disabled: false,
+    style: {},
+    children: [],
+    classList: { toggle: noop, add: noop, remove: noop },
+    addEventListener: noop,
+    prepend: noop,
+    appendChild: noop,
+    getContext: () => ctxStub,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 450, height: 450 })
+  });
+  const elements = new Map();
+  const sandbox = {
+    window: {},
+    document: {
+      getElementById: (id) => {
+        if (!elements.has(id)) elements.set(id, makeEl(id));
+        return elements.get(id);
+      },
+      createElement: () => makeEl('el')
+    },
+    location: { protocol: 'http:', host: 'localhost:8080', hash: '', pathname: '/' },
+    history: { replaceState: noop },
+    WebSocket: function MockWS() { this.readyState = 0; },
+    setTimeout: () => 0,
+    Math,
+    Map,
+    Set,
+    Number,
+    String,
+    JSON
+  };
+  vm.runInNewContext(scriptMatch[1], sandbox);
+
+  const ludo = sandbox.window.__ludo;
+  assert.ok(ludo, 'client exposes __ludo geometry');
+  assert.deepEqual(JSON.parse(JSON.stringify(ludo.YARD)), [[0.7, 0.7], [9.7, 0.7], [9.7, 9.7], [0.7, 9.7]]);
+
+  for (let seat = 0; seat < 4; seat++) {
+    // Every progress -1..56 must resolve to finite pixel coordinates.
+    for (let prog = -1; prog <= 56; prog++) {
+      const [px, py] = ludo.tokenCell(seat, 0, prog);
+      assert.ok(Number.isFinite(px) && Number.isFinite(py), `seat ${seat} prog ${prog} finite coords`);
+    }
+    // prog 51..55 must map 1:1 to HOME_COL[seat][0..4] (regression for B2).
+    for (let i = 0; i < 5; i++) {
+      const [r, c] = ludo.HOME_COL[seat][i];
+      const pos = Array.from(ludo.tokenPos(seat, 51 + i));
+      assert.deepEqual(pos, [c + 0.5, r + 0.5], `seat ${seat} prog ${51 + i} matches HOME_COL[${i}]`);
+    }
+    // prog 56 must sit cleanly inside the 3x3 center box [6..9, 6..9], distinct from prog 55.
+    const pos55 = Array.from(ludo.tokenPos(seat, 55));
+    const pos56 = Array.from(ludo.tokenPos(seat, 56));
+    assert.ok(pos56[0] > 6 && pos56[0] < 9 && pos56[1] > 6 && pos56[1] < 9, `seat ${seat} prog 56 inside center box`);
+    assert.notDeepEqual(pos56, pos55, `seat ${seat} prog 56 distinct from prog 55`);
+  }
 });
